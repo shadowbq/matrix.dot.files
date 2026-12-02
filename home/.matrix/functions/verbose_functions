@@ -9,7 +9,8 @@
 # set verbose level to info
 __MATRIX_VERBOSITY=6
 
-declare -A LOG_LEVELS
+# Indexed (not associative) array: keys are 0-7, so this stays bash 3.2 compatible
+declare -a LOG_LEVELS
 # https://en.wikipedia.org/wiki/Syslog#Severity_level
 LOG_LEVELS=([0]="emerg" [1]="alert" [2]="crit" [3]="err" [4]="warning" [5]="notice" [6]="info" [7]="debug")
 

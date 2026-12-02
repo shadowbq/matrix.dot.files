@@ -5,7 +5,11 @@ claude-todoist
 Print the current TODO list (and status) for the Claude Code (VSCode)
 session tied to your current project directory, rendered with rich.
 
-claude-4-8-opus uses this method to render the TODO lists. 
+claude-4-8-opus uses this method to render the TODO lists.
+
+Sessions are ranked by last activity, not by when their todo list was last
+written, so a live session is never hidden behind a stale one. Each panel
+prints the command to resume that session.
 
 LICENSE: MIT License © 2026
 
@@ -15,23 +19,76 @@ pip install rich
 import argparse
 import json
 import os
+import re
 import select
 import sys
-import termios
 import time
-import tty
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from rich.console import Console, Group
-from rich.table import Table
-from rich.panel import Panel
-from rich.progress_bar import ProgressBar
-from rich.live import Live
-from rich import box
+# Raw-mode keypress handling for watch mode. POSIX-only, and only needed when
+# stdin is a TTY; without it, watch downgrades to a sleep loop and Ctrl-C.
+try:
+    import termios
+    import tty
+except ImportError:  # non-POSIX
+    termios = tty = None
+
+# The only third-party dependency. The shebang resolves python3 through
+# whatever shim is active (pyenv, a venv), so the interpreter that ends up
+# running this may not be the one rich was installed into — name it in the
+# error, or the fix is a guessing game.
+MIN_RICH = (12, 0, 0)
+try:
+    from rich.console import Console, Group
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich.progress_bar import ProgressBar
+    from rich.live import Live
+    from rich import box
+except ImportError as exc:
+    sys.stderr.write(
+        f"claude-todoist: missing dependency '{getattr(exc, 'name', None) or 'rich'}'\n"
+        f"  interpreter: {sys.executable}\n"
+        f"  install:     {sys.executable} -m pip install rich\n"
+    )
+    raise SystemExit(1)
+
+
+def _rich_version():
+    """Installed rich version as a tuple, or None if it can't be determined."""
+    try:
+        from importlib.metadata import version
+        raw = version("rich")
+    except Exception:
+        return None
+    parts = []
+    for chunk in raw.split(".")[:3]:
+        # Leading digits only, so a pre-release like 13.0.0b1 reads as (13, 0, 0)
+        # rather than having its suffix digits folded into the number.
+        match = re.match(r"\d+", chunk)
+        if not match:
+            break
+        parts.append(int(match.group()))
+    return tuple(parts) or None
+
+
+_installed_rich = _rich_version()
+if _installed_rich is not None and _installed_rich < MIN_RICH:
+    have = ".".join(str(p) for p in _installed_rich)
+    need = ".".join(str(p) for p in MIN_RICH)
+    sys.stderr.write(
+        f"claude-todoist: rich {have} is too old (needs >= {need})\n"
+        f"  interpreter: {sys.executable}\n"
+        f"  upgrade:     {sys.executable} -m pip install --upgrade rich\n"
+    )
+    raise SystemExit(1)
 
 console = Console()
+
+__version__ = "1.0.0"
 
 STATUS_STYLE = {
     "completed": ("✔", "green"),
@@ -39,75 +96,192 @@ STATUS_STYLE = {
     "pending": ("○", "grey58"),
 }
 
+# A session whose transcript was appended to this recently is treated as live.
+LIVE_SECS = 180
+# Beyond this, a todo list is old enough that we say so loudly.
+STALE_SECS = 6 * 3600
+
+# --wide-columns: let every column take the width its content needs. Set high
+# enough that rich never shrinks a column, but not so high that fit-to-content
+# renderables become unwieldy.
+WIDE_COLS = 400
+WIDE = False
+
 
 def slugify_cwd(cwd: str) -> str:
-    """Reproduce Claude's project-folder slug from a cwd path."""
-    return str(cwd).rstrip("/").replace("/", "-")
-
-
-def find_project_dir(claude_dir: Path, cwd: str) -> Optional[Path]:
     """
-    Claude names project folders after the directory a session started in,
-    not necessarily the exact cwd you're running this from. Walk up from
-    `cwd` until we find a matching, existing project folder.
+    Reproduce Claude's project-folder slug from a cwd path.
+
+    Claude replaces every character outside [A-Za-z0-9-] with '-', so dots and
+    underscores collapse too: falcon_tag_manager -> falcon-tag-manager. Only
+    translating '/' silently misses any project whose path has a '_' or '.'.
+    """
+    return re.sub(r"[^A-Za-z0-9-]", "-", str(cwd).rstrip("/"))
+
+
+@dataclass
+class DirMatch:
+    """A project folder plus how we arrived at it."""
+    path: Path
+    kind: str  # "exact" | "parent" | "nested" | "ancestor"
+
+
+def find_project_dirs(
+    claude_dir: Path,
+    cwd: str,
+    nested: bool = False,
+    parent_level: int = 0,
+) -> list:
+    """
+    Resolve cwd to project folders, most specific first.
+
+    Search roots are cwd plus `parent_level` directories above it, cumulatively:
+    parent_level=2 searches three levels (cwd, parent, grandparent), so the
+    chain back down to cwd is always covered. For each root we take its own
+    project folder; with `nested`, also the folders for directories *below* it
+    (sub-repos, which the old upward-only walk could never see). A
+    nearest-ancestor guess is the last resort, and is reported as such so it can
+    be flagged rather than passed off as this project's todos. Explicitly
+    requested parents are "parent", not "ancestor" — you asked for those, so
+    they need no warning.
     """
     projects_root = claude_dir / "projects"
+    if not projects_root.is_dir():
+        return []
+
     current = Path(cwd).resolve()
+    roots = [current, *list(current.parents)[: max(0, parent_level)]]
 
-    for path in [current, *current.parents]:
-        slug = slugify_cwd(str(path))
-        candidate = projects_root / slug
-        if candidate.is_dir():
-            return candidate
+    matches, seen = [], set()
 
-    return None
+    def add(path: Path, kind: str) -> None:
+        if path not in seen and path.is_dir():
+            seen.add(path)
+            matches.append(DirMatch(path, kind))
+
+    for depth, root in enumerate(roots):
+        add(projects_root / slugify_cwd(str(root)), "exact" if depth == 0 else "parent")
+
+    if nested or not matches:
+        for root in roots:
+            prefix = slugify_cwd(str(root)) + "-"
+            for candidate in sorted(projects_root.iterdir()):
+                if candidate.name.startswith(prefix):
+                    add(candidate, "nested")
+
+    if not matches:
+        for parent in current.parents:
+            candidate = projects_root / slugify_cwd(str(parent))
+            if candidate.is_dir():
+                add(candidate, "ancestor")
+                break
+
+    return matches
 
 
-def scan_session(jsonl_path: Path):
-    """
-    Single pass over a session file. Returns (ts, todos, meta) where meta holds
-    the AI title and last-seen cwd. ts/todos are the latest TodoWrite state.
-    """
-    latest, latest_ts = None, None
-    title, cwd = None, None
+@dataclass
+class Session:
+    """Latest known state of one session transcript."""
+    path: Path
+    todos: Optional[list] = None
+    todo_ts: Optional[str] = None
+    last_activity: Optional[str] = None
+    title: Optional[str] = None
+    cwd: Optional[str] = None
+    mtime: float = 0.0
 
-    with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    @property
+    def sid(self) -> str:
+        return self.path.stem
 
-            if record.get("aiTitle"):
-                title = record["aiTitle"]
-            if record.get("cwd"):
-                cwd = record["cwd"]
+    @property
+    def age_secs(self) -> float:
+        """Seconds since the transcript was last appended to."""
+        return max(0.0, time.time() - self.mtime)
 
-            ts = record.get("timestamp")
+    @property
+    def is_live(self) -> bool:
+        return self.age_secs < LIVE_SECS
 
-            def consider(todos):
-                nonlocal latest, latest_ts
-                if todos and (latest_ts is None or (ts and ts > latest_ts)):
-                    latest_ts, latest = ts, todos
+    def resume_cmd(self, from_cwd: Optional[str] = None) -> str:
+        """The command that reopens this session, including a cd if needed."""
+        cmd = f"claude --resume {self.sid}"
+        if self.cwd and from_cwd and Path(self.cwd) != Path(from_cwd).resolve():
+            return f"cd {self.cwd} && {cmd}"
+        return cmd
 
-            message = record.get("message")
-            if isinstance(message, dict):
-                for block in message.get("content") or []:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "tool_use"
-                        and block.get("name") == "TodoWrite"
-                    ):
-                        consider(block.get("input", {}).get("todos"))
 
-            tool_result = record.get("toolUseResult")
-            if isinstance(tool_result, dict) and "newTodos" in tool_result:
-                consider(tool_result.get("newTodos"))
+# path -> (bytes_consumed, state dict). Transcripts are append-only and every
+# field we track is latest-wins, so a re-scan only needs the new bytes. Without
+# this, watch mode re-reads tens of MB every tick.
+_SCAN_CACHE: dict = {}
 
-    return latest_ts, latest, {"title": title, "cwd": cwd}
+
+def scan_session(jsonl_path: Path) -> Session:
+    """Scan (incrementally, when possible) one session file for its latest state."""
+    stat = jsonl_path.stat()
+    offset, state = _SCAN_CACHE.get(jsonl_path, (0, None))
+    if state is None or offset > stat.st_size:
+        # First look, or the file shrank/was replaced: start over.
+        offset = 0
+        state = {"todos": None, "todo_ts": None, "last": None, "title": None, "cwd": None}
+
+    if offset < stat.st_size:
+        with jsonl_path.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+
+        # Only consume whole lines; a partial trailing line means the session is
+        # mid-write, so leave it for the next pass.
+        cut = data.rfind(b"\n")
+        if cut != -1:
+            chunk, offset = data[: cut + 1], offset + cut + 1
+            for raw in chunk.split(b"\n"):
+                if not raw.strip():
+                    continue
+                try:
+                    record = json.loads(raw.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    continue
+
+                if record.get("aiTitle"):
+                    state["title"] = record["aiTitle"]
+                if record.get("cwd"):
+                    state["cwd"] = record["cwd"]
+
+                ts = record.get("timestamp")
+                if ts:
+                    state["last"] = ts
+
+                def consider(todos):
+                    if todos and (state["todo_ts"] is None or not ts or ts >= state["todo_ts"]):
+                        state["todos"], state["todo_ts"] = todos, ts
+
+                message = record.get("message")
+                if isinstance(message, dict):
+                    for block in message.get("content") or []:
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") == "tool_use"
+                            and block.get("name") == "TodoWrite"
+                        ):
+                            consider(block.get("input", {}).get("todos"))
+
+                tool_result = record.get("toolUseResult")
+                if isinstance(tool_result, dict) and "newTodos" in tool_result:
+                    consider(tool_result.get("newTodos"))
+
+        _SCAN_CACHE[jsonl_path] = (offset, state)
+
+    return Session(
+        path=jsonl_path,
+        todos=state["todos"],
+        todo_ts=state["todo_ts"],
+        last_activity=state["last"],
+        title=state["title"],
+        cwd=state["cwd"],
+        mtime=stat.st_mtime,
+    )
 
 
 def format_age(ts: str) -> str:
@@ -121,42 +295,61 @@ def format_age(ts: str) -> str:
 
     local = dt.astimezone()
     delta = datetime.now(timezone.utc) - dt
-    secs = int(delta.total_seconds())
+    return f"{local:%H:%M} · {humanize(int(delta.total_seconds()))} ago"
+
+
+def humanize(secs: int) -> str:
+    """Coarse relative duration: 45s, 12m, 3h, 8d."""
+    secs = max(0, secs)
     if secs < 60:
-        rel = f"{secs}s ago"
-    elif secs < 3600:
-        rel = f"{secs // 60}m ago"
-    elif secs < 86400:
-        rel = f"{secs // 3600}h ago"
-    else:
-        rel = f"{secs // 86400}d ago"
-
-    return f"{local:%H:%M} · {rel}"
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    if secs < 86400:
+        return f"{secs // 3600}h"
+    return f"{secs // 86400}d"
 
 
-def build_todos_renderable(session_name: str, ts: str, todos: list, meta: dict = None):
+def liveness_tag(session: Session) -> str:
+    """A short marker describing how current this session is."""
+    if session.is_live:
+        return "[bold green]● LIVE[/bold green]"
+    age = humanize(int(session.age_secs))
+    style = "yellow" if session.age_secs < 86400 else "red"
+    return f"[{style}]○ idle {age}[/{style}]"
+
+
+def build_todos_renderable(session: Session, from_cwd: Optional[str] = None):
     """Build a rich renderable for a todo snapshot (usable with print or Live)."""
-    meta = meta or {}
+    todos = session.todos or []
     total = len(todos)
     done = sum(1 for t in todos if t.get("status") == "completed")
     in_progress = sum(1 for t in todos if t.get("status") == "in_progress")
 
-    title = meta.get("title") or session_name
-    subline_bits = [f"[dim]{session_name[:8]}[/dim]"]
-    if meta.get("cwd"):
-        subline_bits.append(f"[dim]{Path(meta['cwd']).name}[/dim]")
-    age = format_age(ts)
+    title = session.title or session.sid
+    subline_bits = [liveness_tag(session), f"[dim]{session.sid[:8]}[/dim]"]
+    if session.cwd:
+        subline_bits.append(f"[dim]{Path(session.cwd).name}[/dim]")
+    age = format_age(session.todo_ts)
     if age:
-        subline_bits.append(f"[dim]{age}[/dim]")
+        # Distinguish when the list was written from when the session last moved;
+        # a fresh session can still be carrying a days-old list.
+        label = "todos" if session.todo_ts == session.last_activity else "todos written"
+        stale = session.todo_ts and _seconds_since(session.todo_ts) > STALE_SECS
+        style = "yellow" if stale else "dim"
+        subline_bits.append(f"[{style}]{label} {age}[/{style}]")
     subline = "  ·  ".join(subline_bits)
 
-    header = f"[bold cyan]{title}[/bold cyan]\n{subline}"
-    panel = Panel.fit(header, border_style="cyan")
+    header = (
+        f"[bold cyan]{title}[/bold cyan]\n{subline}\n"
+        f"[dim]resume:[/dim] [white]{session.resume_cmd(from_cwd)}[/white]"
+    )
+    panel = Panel.fit(header, border_style="green" if session.is_live else "cyan")
 
-    table = Table(box=box.ROUNDED, show_lines=False, expand=True)
+    table = Table(box=box.ROUNDED, show_lines=False, expand=not WIDE)
     table.add_column("", width=3, justify="center")
     table.add_column("Status", style="bold", width=12)
-    table.add_column("Todo")
+    table.add_column("Todo", no_wrap=WIDE)
 
     for todo in todos:
         status = todo.get("status", "unknown")
@@ -191,39 +384,222 @@ def build_todos_renderable(session_name: str, ts: str, todos: list, meta: dict =
     return Group(panel, table, bar)
 
 
-def collect_results(project_dir: Path):
-    """Return [(ts, session_file, todos, meta), ...] newest-first, or None if empty."""
-    session_files = list(project_dir.glob("*.jsonl"))
-    if not session_files:
-        return None
-
-    results = []
-    for session_file in session_files:
-        ts, todos, meta = scan_session(session_file)
-        if todos:
-            results.append((ts, session_file, todos, meta))
-
-    if not results:
-        return []
-
-    # Sort by todo timestamp (not file mtime) so we get the truly latest state.
-    results.sort(key=lambda r: r[0] or "", reverse=True)
-    return results
+def _seconds_since(ts: str) -> float:
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return 0.0
+    return (datetime.now(timezone.utc) - dt).total_seconds()
 
 
-def build_output(results, all_sessions: bool):
-    """Build a single renderable for one or all sessions' latest todos."""
-    targets = results if all_sessions else results[:1]
-    parts = []
-    for ts, session_file, todos, meta in targets:
-        parts.append(build_todos_renderable(session_file.stem, ts, todos, meta))
-        parts.append("")
+def collect_sessions(dir_matches: list, only_sid: Optional[str] = None) -> list:
+    """
+    Every session across the matched project folders, most recently active
+    first. Sessions with no todo list are kept: dropping them is what let a
+    stale session masquerade as the current one. With `only_sid`, glob just
+    that one transcript — so following a single session stays cheap.
+    """
+    pattern = f"{only_sid}*.jsonl" if only_sid else "*.jsonl"
+    sessions = []
+    for match in dir_matches:
+        for session_file in match.path.glob(pattern):
+            try:
+                sessions.append(scan_session(session_file))
+            except OSError:
+                continue
+
+    sessions.sort(key=lambda s: s.mtime, reverse=True)
+    return sessions
+
+
+def resolve_session(claude_dir: Path, dir_matches: list, spec: str):
+    """
+    Narrow to one session. `spec` may be any of three forms, no extra flag
+    needed to say which:
+
+      * a full id      f7672886-1784-41a4-a52a-a62da53a8776
+      * a short id     f7672886  (any leading part)
+      * a row number   3         (the '#' column from -l)
+
+    Ids are hex uuids and rows are small decimals, so a bare integer is read as
+    a row — and only when it is actually in range, otherwise it falls through
+    to id matching. Row numbers follow the -l ordering, so pass the same
+    -p/-n flags you listed with.
+
+    Session ids are globally unique, so an id that isn't in the folders we
+    resolved from cwd is looked up across every project folder rather than
+    making the caller work out which -p/-n incantation would have found it.
+
+    Returns (dir_matches, sid). Exits with a message on no match or ambiguity.
+    """
+    spec = spec.strip().strip("<>").lower()
+    if not spec:
+        console.print("[red]--session needs a session id, short id, or row number.[/red]")
+        sys.exit(1)
+
+    if spec.isdigit():
+        # Ordering must match build_sessions_table, which sorts by mtime. That
+        # needs no transcript parsing, so resolving a row stays cheap even
+        # across a wide -p/-n sweep.
+        files = []
+        for match in dir_matches:
+            for path in match.path.glob("*.jsonl"):
+                try:
+                    files.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+        files.sort(key=lambda pair: pair[0], reverse=True)
+        index = int(spec)
+        if 1 <= index <= len(files):
+            path = files[index - 1][1]
+            return [DirMatch(path.parent, "exact")], path.stem
+        # Out of range: fall through and try it as an id prefix instead.
+
+    hits = []
+    for match in dir_matches:
+        hits.extend(match.path.glob(f"{spec}*.jsonl"))
+    scope = "this project"
+    if not hits:
+        hits = list((claude_dir / "projects").glob(f"*/{spec}*.jsonl"))
+        scope = "any project"
+
+    hits = sorted(set(hits))
+    if not hits:
+        extra = ""
+        if spec.isdigit():
+            extra = f" There is no row #{spec} either."
+        console.print(
+            f"[red]No session id starting with {spec!r} in {scope}.[/red]{extra}\n"
+            f"[dim]List what is available with: claude-todoist -l  (add -p N -n to widen)[/dim]"
+        )
+        sys.exit(1)
+    if len(hits) > 1:
+        console.print(f"[red]{spec!r} matches {len(hits)} sessions:[/red]")
+        for hit in hits[:10]:
+            console.print(
+                f"  [white]{hit.stem}[/white]  [dim]{hit.parent.name}[/dim]",
+                no_wrap=True, overflow="ellipsis",
+            )
+        console.print("[dim]Pass more of the id.[/dim]")
+        sys.exit(1)
+
+    hit = hits[0]
+    return [DirMatch(hit.parent, "exact")], hit.stem
+
+
+def build_sessions_table(sessions: list, show_project: bool = False):
+    """A one-row-per-session index, for picking which one to resume."""
+    # A full uuid plus a Dir column starves the Title column on narrow
+    # terminals. There, abbreviate the id — `--resume <#>` still resumes it.
+    # --wide-columns opts out of every such compromise.
+    full_id = WIDE or not show_project or console.width >= 120
+
+    table = Table(
+        box=box.ROUNDED,
+        expand=not WIDE,
+        title="Sessions (most recent first)",
+    )
+    table.add_column("#", width=3, justify="right", no_wrap=True)
+    table.add_column("", width=11, no_wrap=True)
+    table.add_column(
+        "Session ID", style="white",
+        width=None if WIDE else (36 if full_id else 9), no_wrap=True,
+    )
+    if show_project:
+        # Searching above cwd mixes directories, so name the one each session ran in.
+        table.add_column(
+            "Dir", style="magenta", no_wrap=True,
+            width=None if WIDE else 18,
+            overflow=None if WIDE else "ellipsis",
+        )
+    table.add_column(
+        "Title", no_wrap=True,
+        overflow=None if WIDE else "ellipsis",
+        ratio=None if WIDE else 1,
+        min_width=None if WIDE else 16,
+    )
+    table.add_column("Todos", width=7, justify="center", no_wrap=True)
+
+    for i, s in enumerate(sessions, 1):
+        if s.todos:
+            done = sum(1 for t in s.todos if t.get("status") == "completed")
+            todo_cell = f"{done}/{len(s.todos)}"
+            if _seconds_since(s.todo_ts) > STALE_SECS:
+                todo_cell = f"[yellow]{todo_cell}[/yellow]"
+        else:
+            todo_cell = "[grey58]—[/grey58]"
+        row = [str(i), liveness_tag(s), s.sid if full_id else s.sid[:8]]
+        if show_project:
+            row.append(Path(s.cwd).name if s.cwd else "")
+        row += [s.title or "", todo_cell]
+        table.add_row(*row)
+
+    hint = "[dim]resume with:[/dim] claude --resume <session id>   " \
+           "[dim]· or:[/dim] claude-todoist --resume <#>"
+    return Group(table, hint)
+
+
+def build_output(sessions: list, all_sessions: bool, from_cwd: Optional[str] = None):
+    """
+    Build the default view: the most recently active session's todos.
+
+    If that session has no todo list, we say so and offer the newest list that
+    does exist, clearly marked, instead of quietly presenting an older
+    session's todos as if they were current.
+    """
+    if all_sessions:
+        parts = []
+        for s in [s for s in sessions if s.todos]:
+            parts.append(build_todos_renderable(s, from_cwd))
+            parts.append("")
+        return Group(*parts)
+
+    newest = sessions[0]
+    if newest.todos:
+        return build_todos_renderable(newest, from_cwd)
+
+    with_todos = next((s for s in sessions if s.todos), None)
+    note = (
+        f"{liveness_tag(newest)} [bold]{newest.title or newest.sid[:8]}[/bold] "
+        f"is the most recent session here and has no todo list.\n"
+        f"[dim]resume:[/dim] {newest.resume_cmd(from_cwd)}"
+    )
+    parts = [
+        (Panel.fit if WIDE else Panel)(
+            note, border_style="yellow", title="No todos in the current session"
+        )
+    ]
+    if with_todos:
+        parts.append(
+            f"[yellow]Showing the newest session that does have one — "
+            f"last written {humanize(int(_seconds_since(with_todos.todo_ts)))} ago, "
+            f"and it is not the session above.[/yellow]"
+        )
+        parts.append(build_todos_renderable(with_todos, from_cwd))
     return Group(*parts)
+
+
+def warn_about_match(dir_matches: list, cwd: str) -> None:
+    """Never let an inexact folder match pass unremarked."""
+    kinds = {m.kind for m in dir_matches}
+    if "ancestor" in kinds:
+        parent = dir_matches[0].path.name
+        console.print(
+            f"[yellow]No Claude project folder for {cwd}[/yellow]\n"
+            f"[dim]Falling back to the nearest ancestor project: {parent}. "
+            f"Its todos belong to a different directory.[/dim]"
+        )
+    elif "nested" in kinds and "exact" not in kinds:
+        names = ", ".join(m.path.name.rsplit("-", 1)[-1] for m in dir_matches)
+        console.print(f"[dim]No sessions for this directory itself; including sub-projects: {names}[/dim]")
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Print current TODOs (and status) for a Claude VSCode project."
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"claude-todoist {__version__}"
     )
     parser.add_argument(
         "--cwd", default=os.getcwd(),
@@ -234,8 +610,38 @@ def main():
         help="Root Claude config directory (default: ~/.claude)."
     )
     parser.add_argument(
-        "--all-sessions", action="store_true",
+        "-a", "--all-sessions", action="store_true",
         help="Show the latest todo snapshot from every session file that has one."
+    )
+    parser.add_argument(
+        "-l", "--sessions", action="store_true",
+        help="List every session for this project with liveness and resume ids."
+    )
+    parser.add_argument(
+        "-r", "--resume", nargs="?", type=int, const=1, metavar="N",
+        help="Print the resume command for session N from --sessions (default: 1, "
+             "the most recent). Emits the bare command so it can be eval'd."
+    )
+    parser.add_argument(
+        "-s", "--session", metavar="ID",
+        help="Follow just one session, given as a full id, a short id, or the row "
+             "number from -l. Keeps -w to a single session so it cannot overflow "
+             "the screen. Ids are searched across every project if not in this one."
+    )
+    parser.add_argument(
+        "-n", "--nested", action="store_true",
+        help="Also include projects for directories below each search root (sub-repos)."
+    )
+    parser.add_argument(
+        "-p", "--parent-level", type=int, default=0, metavar="N",
+        help="Also search N directories above --cwd, cumulatively: -p 2 searches "
+             "three levels (cwd, parent, grandparent). Add --nested to also sweep "
+             "everything below each of those roots."
+    )
+    parser.add_argument(
+        "-W", "--wide-columns", action="store_true",
+        help="Give every column the width its content needs: no truncated titles, "
+             "session ids or todo text. Output may exceed the terminal width."
     )
     parser.add_argument(
         "-w", "--watch", action="store_true",
@@ -248,42 +654,111 @@ def main():
     args = parser.parse_args()
 
     claude_dir = Path(args.claude_dir)
-    project_dir = find_project_dir(claude_dir, args.cwd)
+    if args.wide_columns:
+        # Raise the render width so rich has no reason to shrink any column.
+        global WIDE
+        WIDE = True
+        console.width = max(console.width, WIDE_COLS)
+    if args.parent_level < 0:
+        console.print("[red]--parent-level must be 0 or more.[/red]")
+        sys.exit(1)
+    dir_matches = find_project_dirs(
+        claude_dir, args.cwd, nested=args.nested, parent_level=args.parent_level
+    )
 
-    if project_dir is None:
+    if not dir_matches:
         console.print(f"[red]No Claude project directory found for cwd={args.cwd!r}[/red]")
         sys.exit(1)
 
+    # Resolving by id picks the folder itself, so a cwd-match warning would be
+    # noise — and it must happen before either render path so -w narrows too.
+    only_sid = None
+    if args.session is not None:
+        dir_matches, only_sid = resolve_session(claude_dir, dir_matches, args.session)
+    else:
+        warn_about_match(dir_matches, args.cwd)
+
+    show_project = len(dir_matches) > 1
+
     if args.watch:
-        watch(project_dir, args.all_sessions, args.interval)
+        watch(
+            dir_matches, args.all_sessions, args.interval, args.cwd,
+            sessions_view=args.sessions, show_project=show_project,
+            only_sid=only_sid,
+        )
         return
 
-    results = collect_results(project_dir)
-    if results is None:
-        console.print(f"[red]No session files found in {project_dir}[/red]")
+    sessions = collect_sessions(dir_matches, only_sid=only_sid)
+    if not sessions:
+        console.print(f"[red]No session files found in {dir_matches[0].path}[/red]")
         sys.exit(1)
-    if not results:
+
+    if args.resume is not None:
+        if not 1 <= args.resume <= len(sessions):
+            console.print(f"[red]No session #{args.resume}; there are {len(sessions)}.[/red]")
+            sys.exit(1)
+        # Plain stdout, not rich: this line is meant to be copied or eval'd.
+        print(sessions[args.resume - 1].resume_cmd(args.cwd))
+        return
+
+    if args.sessions:
+        console.print(build_sessions_table(sessions, show_project=show_project))
+        return
+
+    if not any(s.todos for s in sessions):
         console.print("[yellow]No TodoWrite entries found in any session for this project.[/yellow]")
         sys.exit(0)
 
-    console.print(build_output(results, args.all_sessions))
+    console.print(build_output(sessions, args.all_sessions, args.cwd))
 
 
-def watch(project_dir: Path, all_sessions: bool, interval: float):
+def watch(
+    dir_matches: list,
+    all_sessions: bool,
+    interval: float,
+    from_cwd: str,
+    sessions_view: bool = False,
+    show_project: bool = False,
+    only_sid: Optional[str] = None,
+):
     """Poll for todo changes and redraw in place until 'q'/ESC or Ctrl-C."""
     def snapshot():
-        results = collect_results(project_dir)
-        if not results:
+        sessions = collect_sessions(dir_matches, only_sid=only_sid)
+        if not sessions:
+            return Panel(
+                "[yellow]No sessions found yet…[/yellow]", border_style="yellow"
+            )
+        if sessions_view:
+            return build_sessions_table(sessions, show_project=show_project)
+        if not any(s.todos for s in sessions):
             return Panel(
                 "[yellow]No TodoWrite entries found yet…[/yellow]",
                 border_style="yellow",
             )
-        return build_output(results, all_sessions)
+        return build_output(sessions, all_sessions, from_cwd)
 
     hint = "[dim]press q or esc to quit[/dim]"
 
     def frame():
-        return Group(snapshot(), hint)
+        body = snapshot()
+        # Live crops anything taller than the terminal. With --all-sessions that
+        # quietly drops whole sessions off the bottom, so measure and say so
+        # instead of showing a partial list as if it were the whole thing.
+        try:
+            height = len(console.render_lines(body, pad=False))
+        except Exception:
+            height = 0
+        visible = max(1, console.height - 2)
+        parts = []
+        if height > visible:
+            # The bottom is what gets cropped, so this has to sit above the body
+            # to survive — a warning in the cropped region would never be seen.
+            parts.append(
+                f"[yellow]display truncated: {visible} of {height} lines shown — "
+                f"use -l for a compact table, or -s <id> to follow one session[/yellow]"
+            )
+        parts += [body, hint]
+        return Group(*parts)
 
     def should_quit(timeout):
         """Wait up to `timeout`s for a keypress; return True on q/ESC."""
@@ -294,10 +769,19 @@ def watch(project_dir: Path, all_sessions: bool, interval: float):
         return ch in ("q", "Q", "\x1b")
 
     # Keyboard-to-quit needs a real TTY in cbreak mode. When stdin is piped
-    # (no TTY), fall back to a plain sleep loop and rely on Ctrl-C.
-    interactive = sys.stdin.isatty()
+    # (no TTY) or termios is unavailable, fall back to a plain sleep loop and
+    # rely on Ctrl-C.
+    interactive = sys.stdin.isatty() and termios is not None
 
-    with Live(frame(), console=console, screen=False, auto_refresh=False) as live:
+    # vertical_overflow="ellipsis" marks a cropped display with an ellipsis;
+    # the default "crop" hides the overflow with no indication at all.
+    with Live(
+        frame(),
+        console=console,
+        screen=False,
+        auto_refresh=False,
+        vertical_overflow="ellipsis",
+    ) as live:
         old_settings = None
         try:
             if interactive:

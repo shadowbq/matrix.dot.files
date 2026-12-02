@@ -37,20 +37,34 @@ function completions_extended() {
   complete -C "$HOME"/.matrix/extensions/completions/capistrano_completion -o default ca
 }
 
+# The @(...) patterns below need extglob at parse time on bash < 4.1, so enable
+# it around the definition and restore the caller's setting afterwards.
+__matrix_extglob_was_set=$(shopt -p extglob)
+shopt -s extglob
+
 function completions_all() {
 
   # Set the following to the location of the matrix completion dir.
   : ${MATRIX_COMPLETION_DIR:="$HOME"/.matrix/extensions/completions}
   readonly MATRIX_COMPLETION_DIR
 
+  # extglob is also required at match time
+  local _extglob_was_set
+  _extglob_was_set=$(shopt -p extglob)
+  shopt -s extglob
+
   _backup_glob='@(#*#|*@(~|.@(bak|orig|rej|swp|dpkg*|rpm@(orig|new|save))))'
-  _blacklist_glob='@(acroread.sh)'
-  MATRIX_COMPLETION_DIR
+  # rake/capistrano completions are ruby scripts used via `complete -C`, not sourceable
+  _blacklist_glob='@(acroread.sh|rake_completion|capistrano_completion)'
   if [[ -d $MATRIX_COMPLETION_DIR && -r $MATRIX_COMPLETION_DIR && -x $MATRIX_COMPLETION_DIR ]]; then
     for i in $(LC_ALL=C command ls "$MATRIX_COMPLETION_DIR"); do
       i=$MATRIX_COMPLETION_DIR/$i
       [[ ${i##*/} != @($_backup_glob|Makefile*|$_blacklist_glob) && -f $i && -r $i ]] && . "$i"
     done
   fi
-  unset i _blacklist_glob
+  unset i _backup_glob _blacklist_glob
+  eval "$_extglob_was_set"
 }
+
+eval "$__matrix_extglob_was_set"
+unset __matrix_extglob_was_set

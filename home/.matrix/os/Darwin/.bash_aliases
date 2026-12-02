@@ -14,6 +14,7 @@ alias groups-list="dscl . list /Group | grep -v '^_'"
 alias users-list-all="dscl . list /Users | grep -v '^_'"
 
 alias code='open -a "Visual Studio Code.app"'
+alias vscode='/Applications/Visual\ Studio\ Code.app/Contents/Resources/app/bin/code'
 alias firefox='open -a Firefox.app'
 alias chrome='open -a Chrome.app' 
 alias finder='open -a Finder.app .'
